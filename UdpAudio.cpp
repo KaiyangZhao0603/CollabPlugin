@@ -2,68 +2,71 @@
 #include "NetCompat.h"
 
 #include <vector>
-#include <atomic>
-#include <thread>
-#include <algorithm>
-#include <cmath>
-#include <cstdint>
+#include <algorithm> // std::clamp
+#include <cmath>     // lrintf
+#include <cstring>
+
+static constexpr int kDefaultFramesPerPkt = 256; // 每包 256 帧 @ 48kHz ≈5.3ms
 
 bool UdpAudio::startSender(const std::string& ip, int port)
 {
-    ensureWSA();
+    // 关闭已有 sender
+    runTx.store(false);
+    if (thTx.joinable()) thTx.join();
+    if (sockSend != INVALID_SOCK) { do_shutdown(sockSend); CLOSESOCK(sockSend); sockSend = INVALID_SOCK; }
 
-    // 若已在跑，先停
-    stopSender();
-
+    // 建 UDP socket
     sockSend = ::socket(AF_INET, SOCK_DGRAM, 0);
     if (sockSend == INVALID_SOCK) return false;
+    setSendBuf(sockSend, 1 << 20); // 1MB 发送缓冲
 
-    setSendBuf(sockSend, 1 << 20);
-
-    sockaddr_in dst{};
-    dst.sin_family = AF_INET;
-    dst.sin_port   = htons(static_cast<uint16_t>(port));
-    if (::inet_pton(AF_INET, ip.c_str(), &dst.sin_addr) != 1) { CLOSESOCK(sockSend); sockSend = INVALID_SOCK; return false; }
-
-    runSend.store(true);
-    thSend = std::thread([this, dst]()
+    // 目的地址
+    sockaddr_in dst{}; dst.sin_family = AF_INET;
+    dst.sin_port = htons(static_cast<uint16_t>(port));
+    if (::inet_pton(AF_INET, ip.c_str(), &dst.sin_addr) != 1)
     {
-        const int ch   = 2;
-        const int maxN = 2048; // 一个包里最多的帧数
+        CLOSESOCK(sockSend); sockSend = INVALID_SOCK; return false;
+    }
 
-        std::vector<std::vector<float>> buf(ch, std::vector<float>(maxN));
-        std::vector<float*> pull(ch);
-        for (int c = 0; c < ch; ++c) pull[c] = buf[c].data();
+    // 启动发送线程
+    runTx.store(true);
+    thTx = std::thread([this, dst]() mutable
+    {
+        const int chLocal = ch;
+        const int framesMax = kDefaultFramesPerPkt;
 
-        std::vector<int16_t> pcm;
+        std::vector<std::vector<float>> buf(chLocal, std::vector<float>(framesMax));
+        std::vector<float*> pull(chLocal);
+        for (int c = 0; c < chLocal; ++c) pull[c] = buf[c].data();
 
-        while (runSend.load())
+        while (runTx.load())
         {
-            int got = onPullFrames ? onPullFrames(pull.data(), ch, maxN) : 0;
-            if (got > 0)
+            int n = 0;
+            if (onPullFrames)
+                n = onPullFrames(pull.data(), chLocal, framesMax);
+
+            if (n <= 0)
             {
-                // float [-1,1] -> int16
-                pcm.resize(static_cast<size_t>(got) * ch);
-                for (int i = 0; i < got; ++i)
+                sleep_ms(5);
+                continue;
+            }
+
+            // float [-1,1] -> int16 interleaved
+            std::vector<int16_t> pcm(static_cast<size_t>(n) * chLocal);
+            for (int i = 0; i < n; ++i)
+                for (int c = 0; c < chLocal; ++c)
                 {
-                    for (int c = 0; c < ch; ++c)
-                    {
-                        float v = std::clamp(buf[c][i], -1.0f, 1.0f);
-                        pcm[static_cast<size_t>(i) * ch + c] = static_cast<int16_t>(lrintf(v * 32767.0f));
-                    }
+                    float v = std::clamp(pull[c][i], -1.0f, 1.0f);
+                    pcm[static_cast<size_t>(i) * chLocal + c] =
+                        static_cast<int16_t>(lrintf(v * 32767.0f));
                 }
 
-                ::sendto(sockSend,
-                         reinterpret_cast<const char*>(pcm.data()),
-                         to_buf_len(pcm.size() * sizeof(int16_t)),
-                         0,
-                         reinterpret_cast<const sockaddr*>(&dst),
-                         sizeof(dst));
-            }
-            else
-            {
-                sleep_ms(2);
-            }
+            ::sendto(sockSend,
+                     reinterpret_cast<const char*>(pcm.data()),
+                     static_cast<int>(pcm.size() * sizeof(int16_t)),
+                     0,
+                     reinterpret_cast<const sockaddr*>(&dst),
+                     static_cast<socklen_t>(sizeof(dst)));
         }
     });
 
@@ -72,61 +75,57 @@ bool UdpAudio::startSender(const std::string& ip, int port)
 
 bool UdpAudio::startReceiver(int port)
 {
-    ensureWSA();
-
-    stopReceiver();
+    // 关闭已有 receiver
+    runRx.store(false);
+    if (thRx.joinable()) thRx.join();
+    if (sockRecv != INVALID_SOCK) { do_shutdown(sockRecv); CLOSESOCK(sockRecv); sockRecv = INVALID_SOCK; }
 
     sockRecv = ::socket(AF_INET, SOCK_DGRAM, 0);
     if (sockRecv == INVALID_SOCK) return false;
+    setRecvBuf(sockRecv, 1 << 20);        // 1MB 接收缓冲
+    setRecvTimeoutMs(sockRecv, 200);      // 200ms 超时以便可退出
 
-    setRecvBuf(sockRecv, 1 << 20);
-    setRecvTimeoutMs(sockRecv, 200);
-
-    sockaddr_in a{};
-    a.sin_family      = AF_INET;
-    a.sin_port        = htons(static_cast<uint16_t>(port));
-    a.sin_addr.s_addr = INADDR_ANY;
+    sockaddr_in a{}; a.sin_family = AF_INET;
+    a.sin_port = htons(static_cast<uint16_t>(port));
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
 
     if (::bind(sockRecv, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0)
     {
-        CLOSESOCK(sockRecv);
-        sockRecv = INVALID_SOCK;
-        return false;
+        CLOSESOCK(sockRecv); sockRecv = INVALID_SOCK; return false;
     }
 
-    runRecv.store(true);
-    thRecv = std::thread([this]()
+    runRx.store(true);
+    thRx = std::thread([this]()
     {
-        const int ch   = 2;
-        const int maxN = 2048;
+        const int chLocal = ch;
 
-        std::vector<int16_t> pkt(static_cast<size_t>(maxN) * ch);
-        std::vector<std::vector<float>> dec;
+        // 接收缓冲：最多一包 kDefaultFramesPerPkt
+        const int framesMax = kDefaultFramesPerPkt;
+        std::vector<int16_t> pkt(static_cast<size_t>(framesMax) * chLocal);
 
-        while (runRecv.load())
+        while (runRx.load())
         {
-            auto byteCap = pkt.size() * sizeof(int16_t);
+            auto nbytes = ::recv(sockRecv,
+                                 reinterpret_cast<char*>(pkt.data()),
+                                 static_cast<int>(pkt.size() * sizeof(int16_t)),
+                                 0);
+            if (nbytes <= 0)
+                continue;
 
-            auto n = ::recv(sockRecv,
-                            reinterpret_cast<char*>(pkt.data()),
-                            to_buf_len(byteCap),
-                            0);
-
-            if (n <= 0) continue;
-
-            int frames = static_cast<int>(n / static_cast<int>(ch * sizeof(int16_t)));
+            // 计算帧数并校验整包
+            const int frames = static_cast<int>(nbytes) / static_cast<int>(sizeof(int16_t) * chLocal);
             if (frames <= 0) continue;
 
-            dec.assign(ch, std::vector<float>(frames));
+            std::vector<std::vector<float>> dec(chLocal, std::vector<float>(frames));
             for (int i = 0; i < frames; ++i)
-                for (int c = 0; c < ch; ++c)
-                    dec[c][i] = static_cast<float>(pkt[static_cast<size_t>(i) * ch + c]) / 32767.0f;
+                for (int c = 0; c < chLocal; ++c)
+                    dec[c][i] = static_cast<float>(pkt[static_cast<size_t>(i) * chLocal + c]) / 32767.0f;
 
             if (onPushFrames)
             {
-                std::vector<const float*> src(ch);
-                for (int c = 0; c < ch; ++c) src[c] = dec[c].data();
-                onPushFrames(src.data(), ch, frames);
+                std::vector<const float*> src(chLocal);
+                for (int c = 0; c < chLocal; ++c) src[c] = dec[c].data();
+                onPushFrames(src.data(), chLocal, frames);
             }
         }
     });
@@ -134,22 +133,15 @@ bool UdpAudio::startReceiver(int port)
     return true;
 }
 
-void UdpAudio::stopSender()
-{
-    runSend.store(false);
-    if (sockSend != INVALID_SOCK) { do_shutdown(sockSend); CLOSESOCK(sockSend); sockSend = INVALID_SOCK; }
-    if (thSend.joinable()) thSend.join();
-}
-
-void UdpAudio::stopReceiver()
-{
-    runRecv.store(false);
-    if (sockRecv != INVALID_SOCK) { do_shutdown(sockRecv); CLOSESOCK(sockRecv); sockRecv = INVALID_SOCK; }
-    if (thRecv.joinable()) thRecv.join();
-}
-
 void UdpAudio::stop()
 {
-    stopSender();
-    stopReceiver();
+    // 停发送
+    runTx.store(false);
+    if (thTx.joinable()) thTx.join();
+    if (sockSend != INVALID_SOCK) { do_shutdown(sockSend); CLOSESOCK(sockSend); sockSend = INVALID_SOCK; }
+
+    // 停接收
+    runRx.store(false);
+    if (thRx.joinable()) thRx.join();
+    if (sockRecv != INVALID_SOCK) { do_shutdown(sockRecv); CLOSESOCK(sockRecv); sockRecv = INVALID_SOCK; }
 }

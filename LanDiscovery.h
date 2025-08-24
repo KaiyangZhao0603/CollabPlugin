@@ -23,6 +23,6 @@ private:
   std::atomic<bool> run{false};
 
   // 记录 socket，便于 stop() 时 shutdown/close
-  int sockTx{-1};
-  int sockRx{-1};
+  [[maybe_unused]] int sockTx{-1};
+  [[maybe_unused]] int sockRx{-1};
 };

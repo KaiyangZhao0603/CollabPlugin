@@ -2,6 +2,7 @@
 #pragma once
 #include <cstdint>
 #include <thread>
+#include <chrono>
 
 #if defined(_WIN32)
   #include <winsock2.h>
@@ -43,7 +44,7 @@
   }
   static inline void setSendBuf(int s, int bytes){ setsockopt(s, SOL_SOCKET, SO_SNDBUF, &bytes, sizeof(bytes)); }
   static inline void setRecvBuf(int s, int bytes){ setsockopt(s, SOL_SOCKET, SO_RCVBUF, &bytes, sizeof(bytes)); }
-  static inline void sleep_ms(int ms){ usleep(ms*1000); }
+  static inline void sleep_ms(int ms){ std::this_thread::sleep_for(std::chrono::milliseconds(ms));}
   static inline void do_shutdown(int s){ shutdown(s, SHUT_RDWR); }
   #if defined(__APPLE__)
     #include <libkern/OSByteOrder.h>

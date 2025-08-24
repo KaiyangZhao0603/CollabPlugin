@@ -1,0 +1,36 @@
+{
+  "version": 4,
+  "configurePresets": [
+    {
+      "name": "mac-debug",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/mac-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "mac-release",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/mac-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "win64-llvm-release",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/win64-llvm-release",
+      "cacheVariables": {
+        "CMAKE_TOOLCHAIN_FILE": "${sourceDir}/cmake/toolchains/llvm-mingw64.cmake",
+        "CMAKE_BUILD_TYPE": "Release",
+        "JUCE_COPY_PLUGIN_AFTER_BUILD": "OFF"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "mac-debug", "configurePreset": "mac-debug" },
+    { "name": "mac-release", "configurePreset": "mac-release" },
+    { "name": "win64-llvm-release", "configurePreset": "win64-llvm-release" }
+  ]
+}
