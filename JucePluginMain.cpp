@@ -3,7 +3,6 @@
 #include <atomic>
 #include <thread>
 #include <vector>
-#include <algorithm> // for std::max
 
 #include "LanDiscovery.h"
 #include "UdpAudio.h"
@@ -43,13 +42,6 @@ public:
         sendRing = std::make_unique<AudioRingBuffer>(2, sampleRate * 2);
         recvRing = std::make_unique<AudioRingBuffer>(2, sampleRate * 2);
 
-        // 预分配接收混音的临时缓冲
-        mixBuf.setSize(2, std::max(blockSize, 512));
-
-        // 无条件更新 UDP 音频格式（适配宿主变更的采样率）
-        udp.setFormat(2, sampleRate);
-
-        // 只在第一次进入时启动网络部件（端口探测 + 发现 + TCP）
         if (!lanStarted.exchange(true))
         {
             // —— 配置 UDP 回调 ——
@@ -63,6 +55,9 @@ public:
                 return sendRing->read(dst, ch, maxN);
             };
 
+            // 告诉 UdpAudio 我们期望的通道数与采样率（你的 UdpAudio 有成员 ch/sr）
+            udp.setFormat(2, sampleRate);
+
             // —— 尝试绑定 UDP 接收端口（冲突时回退）——
             auto tryStartUdpRx = [this](int p1, int p2) -> int
             {
@@ -72,7 +67,7 @@ public:
             };
             myAudioPort = tryStartUdpRx(55010, 55012);
 
-            // —— 启动 TCP 控制服务器（收到 clip 的占位回调；冲突时回退）——
+            // —— 启动 TCP 控制服务器（回调只做占位；冲突时回退）——
             auto onClip = [](const std::string& meta, const std::vector<uint8_t>& data)
             {
             #if JUCE_DEBUG
@@ -90,39 +85,19 @@ public:
             };
             myCtrlPort = tryStartTcp(55020, 55022);
 
-            // —— 只有端口成功后才启动 LAN 发现，并设置“自动开 sender”逻辑 —— 
-            if (myAudioPort > 0 && myCtrlPort > 0)
+            // —— LAN 发现（忽略自己；广播“实际占用的端口”）——
+            disco.onPeer = [this](const PeerInfo& p)
             {
-                disco.onPeer = [this](const PeerInfo& p)
-                {
-                    // 忽略自己
-                    if (p.audioPort == myAudioPort && p.ctrlPort == myCtrlPort)
-                        return;
+                if (p.audioPort == myAudioPort && p.ctrlPort == myCtrlPort)
+                    return; // 忽略自己
 
-                    peerIp        = p.ip;
-                    peerAudioPort = p.audioPort;
-                    peerCtrlPort  = p.ctrlPort;
-                    lastPeerName  = p.name;
-                    peerChanged.store(true);
-
-                    // 若用户已经打开“Send Monitor”，自动尝试开 sender
-                    if (monitoringSend.load() && !senderStarted.load() && !peerIp.empty())
-                    {
-                        const bool ok = udp.startSender(peerIp, peerAudioPort);
-                        senderStarted.store(ok);
-                       #if JUCE_DEBUG
-                        if (!ok) DBG("[Udp] auto startSender failed");
-                       #endif
-                    }
-                };
-
-                disco.start(/*myAudioPort*/ myAudioPort, /*myCtrlPort*/ myCtrlPort, "LiveUser");
-            }
-           #if JUCE_DEBUG
-            else {
-                DBG("[Init] UDP/TCP ports not acquired; LAN discovery not started.");
-            }
-           #endif
+                peerIp        = p.ip;
+                peerAudioPort = p.audioPort;
+                peerCtrlPort  = p.ctrlPort;
+                lastPeerName  = p.name;
+                peerChanged.store(true);
+            };
+            disco.start(/*myAudioPort*/ myAudioPort, /*myCtrlPort*/ myCtrlPort, "LiveUser");
         }
     }
 
@@ -134,24 +109,14 @@ public:
         disco.stop();
         lanStarted.store(false);
 
-        // 清理状态，保证下一次 prepare 更干净
-        senderStarted.store(false);
-        peerIp.clear(); lastPeerName.clear();
-        peerAudioPort = 0; peerCtrlPort = 0;
-        myAudioPort = 0; myCtrlPort = 0;
-
         sendRing.reset();
         recvRing.reset();
-        mixBuf.setSize(0, 0);
     }
 
     void processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override
     {
         const int n     = buffer.getNumSamples();
         const int numCh = buffer.getNumChannels();
-
-        if (mixBuf.getNumSamples() < n)
-            mixBuf.setSize(2, n, false, false, true);
 
         // —— 发送：输入写到发送环缓（后台线程会拉取并发 UDP）——
         if (monitoringSend.load() && sendRing)
@@ -162,22 +127,19 @@ public:
             sendRing->write(ins, 2, n);
         }
 
-        // —— 接收：先读到临时缓冲，再与宿主输出 50/50 混合 —— 
+        // —— 接收：从环缓读，叠加到输出（-6 dB）——
         if (monitoringRecv.load() && recvRing)
         {
             float* outL = buffer.getWritePointer(0);
             float* outR = (numCh > 1 ? buffer.getWritePointer(1) : outL);
+            float* outs[2] = { outL, outR };
 
-            float* tmpL = mixBuf.getWritePointer(0);
-            float* tmpR = mixBuf.getWritePointer(1);
-            float* tmpPtrs[2] = { tmpL, tmpR };
-
-            const int got = recvRing->read(tmpPtrs, 2, n);
-
+            const int got = recvRing->read(outs, 2, n);
             for (int i = 0; i < got; ++i)
             {
-                outL[i] = 0.5f * outL[i] + 0.5f * tmpL[i];
-                if (numCh > 1) outR[i] = 0.5f * outR[i] + 0.5f * tmpR[i];
+                const size_t si = static_cast<size_t>(i);
+                outL[si] = 0.5f * outL[si] + 0.5f * outs[0][si];
+                if (numCh > 1) outR[si] = 0.5f * outR[si] + 0.5f * outs[1][si];
             }
         }
     }
@@ -191,31 +153,17 @@ public:
         // 开始发送时，若还没建 sender 且已经发现对端，则启动
         if (toOn && !senderStarted.load() && !peerIp.empty())
         {
-            const bool ok = udp.startSender(peerIp, peerAudioPort);
+            const bool ok = udp.startSender(peerIp, peerAudioPort); // ★ 两参版本
             senderStarted.store(ok);
            #if JUCE_DEBUG
             if (!ok) DBG("[Udp] startSender failed");
            #endif
-        }
-        else if (!toOn)
-        {
-            // 关闭发送监控时，复位标志；下次再开时会重新 startSender
-            senderStarted.store(false);
         }
     }
 
     void toggleRecv()
     {
         monitoringRecv.store(!monitoringRecv.load());
-    }
-
-    // —— 给 Editor 的只读/动作接口（兜底自动开 sender）——
-    bool monitoringSendOn() const { return monitoringSend.load(); }
-    bool senderIsStarted() const  { return senderStarted.load(); }
-    void tryStartSenderIfPeerReady()
-    {
-        if (!peerIp.empty() && !senderStarted.load() && monitoringSend.load())
-            senderStarted.store(udp.startSender(peerIp, peerAudioPort));
     }
 
     juce::String getPeerDisplay() const
@@ -238,7 +186,6 @@ private:
 
     // 缓冲
     std::unique_ptr<AudioRingBuffer> sendRing, recvRing;
-    juce::AudioBuffer<float>         mixBuf;      // 接收混音临时缓冲
 
     // 状态
     std::atomic<bool> lanStarted{false};
@@ -307,10 +254,6 @@ private:
     {
         if (proc.hasPeerChangedAndReset())
             peer.setText(proc.getPeerDisplay(), juce::dontSendNotification);
-
-        // 兜底：若用户先开了 Send，后发现到对端，这里再试一次
-        if (proc.monitoringSendOn() && !proc.senderIsStarted())
-            proc.tryStartSenderIfPeerReady();
     }
 
     void refresh() { /* 可加颜色状态 */ }

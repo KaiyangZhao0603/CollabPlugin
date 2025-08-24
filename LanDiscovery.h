@@ -9,6 +9,7 @@ struct PeerInfo {
   std::string name;
   int audioPort = 0;
   int ctrlPort  = 0;
+  std::string instanceId; 
 };
 
 class LanDiscovery {
