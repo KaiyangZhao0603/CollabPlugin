@@ -1,0 +1,28 @@
+#pragma once
+#include <string>
+#include <thread>
+#include <atomic>
+#include <functional>
+
+struct PeerInfo {
+  std::string ip;
+  std::string name;
+  int audioPort = 0;
+  int ctrlPort  = 0;
+};
+
+class LanDiscovery {
+public:
+  std::function<void(const PeerInfo&)> onPeer;
+
+  void start(int myAudioPort, int myCtrlPort, const std::string& myName);
+  void stop();
+
+private:
+  std::thread thTx, thRx;
+  std::atomic<bool> run{false};
+
+  // 记录 socket，便于 stop() 时 shutdown/close
+  int sockTx{-1};
+  int sockRx{-1};
+};

@@ -1,0 +1,39 @@
+# macOS system files
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Build directory (CMake, Xcode, etc.)
+build/
+Build/
+build*/
+CMakeBuild/
+cmake-build-debug/
+cmake-build-release/
+
+# Compiled files
+*.o
+*.obj
+*.slo
+*.lo
+*.so
+*.a
+*.lib
+*.dll
+*.exe
+
+# VST3/AU/AAX Plugin files
+*.vst3
+*.component
+*.aaxplugin
+
+# IDE-specific files
+.vscode/
+.idea/
+*.suo
+*.user
+*.xcodeproj/
+*.xcworkspace/
+
+# Log files
+*.log
